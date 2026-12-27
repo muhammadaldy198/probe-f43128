@@ -42,7 +42,16 @@ P = {
     "breadth_up": 6,        # names trending up that widen the core sleeve
     "rs_top_wide": 3,
     "core_w_wide": 0.0,
-    "probe_w": 0.07,         # opening equal-basket probe weight per name
+    "probe_w": 0.09,         # opening equal-basket probe weight per name
+    "rsi_max": 100.0,        # washout entries only when RSI is washed out
+    "weak_w": 0.0,           # weakest-first sleeve weight per name
+    "weak_k": 4,             # weakest names held by that sleeve
+    "weak_dip": 0.03,        # minimum dip for the weakest sleeve
+    "mom_w": 0.0,            # breadth momentum sleeve weight per name
+    "cap_w": 0.0,            # capitulation range-expansion sleeve weight
+    "low_w": 0.0,            # range-low reclaim sleeve weight
+    "brk_w": 0.0,            # compression breakout sleeve weight
+    "rel_w": 0.24,           # relative-dip (vs basket median) sleeve weight
 }
 
 HIST = {}      # symbol -> list of (close, high, low) as floats, oldest first
@@ -78,9 +87,22 @@ def _features(symbol):
     ma = sum(closes[-12:]) / len(closes[-12:])
     rets = [closes[i] / closes[i - 1] - 1.0 for i in range(max(1, len(closes) - 24), len(closes))]
     vol = math.sqrt(sum(r * r for r in rets) / len(rets)) if rets else 0.01
+    gains = [max(0.0, closes[i] - closes[i - 1]) for i in range(max(1, len(closes) - 14), len(closes))]
+    losses = [max(0.0, closes[i - 1] - closes[i]) for i in range(max(1, len(closes) - 14), len(closes))]
+    avg_gain = sum(gains) / len(gains) if gains else 0.0
+    avg_loss = sum(losses) / len(losses) if losses else 0.0
+    rsi = 100.0 if avg_loss == 0 else 100.0 - 100.0 / (1.0 + avg_gain / avg_loss)
+    ranges = [(r[1] - r[2]) / r[0] for r in rows[-24:] if r[0] > 0]
+    med_range = sorted(ranges)[len(ranges) // 2] if ranges else 0.01
+    range_ratio = ((high - low) / last) / med_range if med_range > 0 else 1.0
+    lows72 = [r[2] for r in rows[-72:]]
+    highs72 = [r[1] for r in rows[-72:]]
+    span = max(highs72) - min(lows72)
+    pos72 = (last - min(lows72)) / span if span > 0 else 0.5
     return {"dip": dip, "clv": clv, "step": step, "ret_rs": ret_rs,
             "above_ma": last > ma, "vol": max(vol, 0.002), "last": last,
-            "bars": len(closes)}
+            "bars": len(closes), "rsi": rsi, "range_ratio": range_ratio,
+            "pos72": pos72}
 
 
 def _targets(state, feats):
@@ -100,12 +122,41 @@ def _targets(state, feats):
     for sym in leaders:
         want[sym] = max(want.get(sym, 0.0), core_w)
     for sym, f in feats.items():
-        if f["dip"] >= P["dip_min"] and f["clv"] >= P["clv_min"] and f["step"] >= P["confirm"]:
+        if (f["dip"] >= P["dip_min"] and f["clv"] >= P["clv_min"]
+                and f["step"] >= P["confirm"] and f["rsi"] <= P["rsi_max"]):
             depth = min(1.0, (f["dip"] - P["dip_min"]) /
                         max(1e-9, P["dip_full"] - P["dip_min"]))
             size = P["wash_w"] * (0.45 + 0.55 * depth)
             size *= min(1.3, max(0.6, 0.012 / f["vol"]))
             want[sym] = max(want.get(sym, 0.0), size)
+    if P["weak_w"] > 0:
+        weakest = sorted(feats, key=lambda s: feats[s]["dip"], reverse=True)
+        for sym in weakest[:P["weak_k"]]:
+            if feats[sym]["dip"] >= P["weak_dip"]:
+                want[sym] = max(want.get(sym, 0.0), P["weak_w"])
+    if P["mom_w"] > 0:
+        for sym, f in feats.items():
+            if f["above_ma"] and f["ret_rs"] > 0:
+                want[sym] = max(want.get(sym, 0.0), P["mom_w"])
+    if P["cap_w"] > 0:
+        for sym, f in feats.items():
+            if f["range_ratio"] >= 2.0 and f["clv"] >= 0.7 and f["dip"] >= 0.04:
+                want[sym] = max(want.get(sym, 0.0), P["cap_w"])
+    if P["low_w"] > 0:
+        for sym, f in feats.items():
+            if f["pos72"] <= 0.15 and f["clv"] >= 0.6 and f["step"] >= 0.001:
+                want[sym] = max(want.get(sym, 0.0), P["low_w"])
+    if P["brk_w"] > 0:
+        for sym, f in feats.items():
+            if f["pos72"] >= 0.85 and f["range_ratio"] >= 1.5 and f["clv"] >= 0.7:
+                want[sym] = max(want.get(sym, 0.0), P["brk_w"])
+    if P["rel_w"] > 0 and feats:
+        dips = sorted(f["dip"] for f in feats.values())
+        med_dip = dips[len(dips) // 2]
+        for sym, f in feats.items():
+            if (f["dip"] - med_dip >= 0.03 and f["clv"] >= 0.6
+                    and f["step"] >= 0.001):
+                want[sym] = max(want.get(sym, 0.0), P["rel_w"])
     cap = state.hello["caps"]["max_weight_bps"] / 10000.0 - 0.01
     want = {s: min(w, cap) for s, w in want.items()}
     gross = sum(want.values())
