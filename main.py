@@ -70,6 +70,14 @@ P = {
     "gap_w": 0.0,            # gap-down reversal sleeve weight
     "vexp_w": 0.0,           # volatility expansion sleeve weight
     "zrev_w": 0.24,          # range-position mean reversion sleeve
+    "trend_gate": 0.0,       # basket ret24 regime gate for targets
+    "comp_w": 0.0,           # volatility compression sleeve
+    "rsidiv_w": 0.0,         # RSI oversold divergence sleeve
+    "don_w": 0.0,            # Donchian breakout sleeve
+    "macross_w": 0.0,        # MA-cross trend sleeve
+    "pair_w": 0.0,           # pairs laggard sleeve
+    "thrust_w": 0.0,         # breadth thrust sleeve
+    "capbread_w": 0.12,      # capitulation breadth sleeve
 }
 
 HIST = {}      # symbol -> list of (close, high, low) as floats, oldest first
@@ -202,6 +210,42 @@ def _targets(state, feats):
         for sym, f in feats.items():
             if f["pos72"] <= 0.25 and f["ret6"] <= -0.03 and f["clv"] >= 0.6:
                 want[sym] = max(want.get(sym, 0.0), P["zrev_w"])
+    if P["trend_gate"] and feats:
+        med24 = sorted(f["ret24"] for f in feats.values())[len(feats) // 2]
+        if med24 < P["trend_gate"]:
+            want = {s: w * 0.5 for s, w in want.items()}
+    if P["comp_w"] > 0:
+        for sym, f in feats.items():
+            if f["range_ratio"] <= 0.6 and f["above_ma"] and f["ret24"] > 0:
+                want[sym] = max(want.get(sym, 0.0), P["comp_w"])
+    if P["rsidiv_w"] > 0:
+        for sym, f in feats.items():
+            if f["rsi"] <= 30 and f["clv"] >= 0.6 and f["step"] >= 0.001:
+                want[sym] = max(want.get(sym, 0.0), P["rsidiv_w"])
+    if P["don_w"] > 0:
+        for sym, f in feats.items():
+            if f["pos72"] >= 0.95 and f["step"] >= 0.002:
+                want[sym] = max(want.get(sym, 0.0), P["don_w"])
+    if P["macross_w"] > 0:
+        for sym, f in feats.items():
+            if f["above_ma"] and f["ret6"] > 0.01 and f["ret24"] > 0:
+                want[sym] = max(want.get(sym, 0.0), P["macross_w"])
+    if P["pair_w"] > 0 and feats:
+        med6 = sorted(f["ret6"] for f in feats.values())[len(feats) // 2]
+        for sym, f in feats.items():
+            if med6 - f["ret6"] >= 0.04 and f["clv"] >= 0.6:
+                want[sym] = max(want.get(sym, 0.0), P["pair_w"])
+    if P["thrust_w"] > 0 and feats:
+        up = sum(1 for f in feats.values() if f["step"] > 0.002)
+        if up >= 6:
+            for sym in feats:
+                want[sym] = max(want.get(sym, 0.0), P["thrust_w"])
+    if P["capbread_w"] > 0 and feats:
+        down = sum(1 for f in feats.values() if f["dip"] >= 0.08)
+        if down >= 5:
+            for sym, f in feats.items():
+                if f["clv"] >= 0.6:
+                    want[sym] = max(want.get(sym, 0.0), P["capbread_w"])
     slot_n = P["slots"]
     if P["regime_slots"] and feats:
         up = sum(1 for f in feats.values() if f["ret_rs"] > 0)
