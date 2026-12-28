@@ -52,6 +52,12 @@ P = {
     "low_w": 0.0,            # range-low reclaim sleeve weight
     "brk_w": 0.0,            # compression breakout sleeve weight
     "rel_w": 0.24,           # relative-dip (vs basket median) sleeve weight
+    "acc_w": 0.0,            # second-leg capitulation sleeve weight
+    "rel_gate": 0.0,         # basket median dip needed for relative sleeve
+    "cap_add": 0.0,          # capitulation add-on weight over counting
+    "pyr_w": 0.0,            # pyramid winners target weight
+    "avg_w": 0.0,            # averaging-down tranche target weight
+    "slots": 3,              # max simultaneous target names
 }
 
 HIST = {}      # symbol -> list of (close, high, low) as floats, oldest first
@@ -102,7 +108,9 @@ def _features(symbol):
     return {"dip": dip, "clv": clv, "step": step, "ret_rs": ret_rs,
             "above_ma": last > ma, "vol": max(vol, 0.002), "last": last,
             "bars": len(closes), "rsi": rsi, "range_ratio": range_ratio,
-            "pos72": pos72}
+            "pos72": pos72,
+            "ret6": last / closes[-7] - 1.0 if len(closes) > 7 else 0.0,
+            "ret24": last / closes[-25] - 1.0 if len(closes) > 25 else 0.0}
 
 
 def _targets(state, feats):
@@ -154,9 +162,17 @@ def _targets(state, feats):
         dips = sorted(f["dip"] for f in feats.values())
         med_dip = dips[len(dips) // 2]
         for sym, f in feats.items():
-            if (f["dip"] - med_dip >= 0.03 and f["clv"] >= 0.6
-                    and f["step"] >= 0.001):
+            if (med_dip >= P["rel_gate"] and f["dip"] - med_dip >= 0.03
+                    and f["clv"] >= 0.6 and f["step"] >= 0.001):
                 want[sym] = max(want.get(sym, 0.0), P["rel_w"])
+    if P["acc_w"] > 0:
+        for sym, f in feats.items():
+            if (f["ret24"] <= -0.08 and f["ret6"] <= -0.04
+                    and f["clv"] >= 0.65 and f["step"] >= 0.001):
+                want[sym] = max(want.get(sym, 0.0), P["acc_w"])
+    if len(want) > P["slots"]:
+        keep = sorted(want, key=lambda s: want[s], reverse=True)[:P["slots"]]
+        want = {s: want[s] for s in keep}
     cap = state.hello["caps"]["max_weight_bps"] / 10000.0 - 0.01
     want = {s: min(w, cap) for s, w in want.items()}
     gross = sum(want.values())
@@ -185,6 +201,16 @@ def on_batch(state, batch):
         if f is not None:
             feats[sym] = f
     want = _targets(state, feats)
+    if P["pyr_w"] > 0:
+        for sym, meta in list(ENTRY.items()):
+            price = _price(state, sym)
+            if price and meta[0] and price / meta[0] - 1.0 >= 0.02:
+                want[sym] = max(want.get(sym, 0.0), P["pyr_w"])
+    if P["avg_w"] > 0:
+        for sym, meta in list(ENTRY.items()):
+            price = _price(state, sym)
+            if price and meta[0] and price / meta[0] - 1.0 <= -0.02:
+                want[sym] = max(want.get(sym, 0.0), P["avg_w"])
 
     orders = []
     cash = state.cash / 1e6
