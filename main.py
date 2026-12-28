@@ -54,12 +54,22 @@ P = {
     "rel_w": 0.24,           # relative-dip (vs basket median) sleeve weight
     "acc_w": 0.0,            # second-leg capitulation sleeve weight
     "rel_gate": 0.0,         # basket median dip needed for relative sleeve
+    "rel_excess": 0.03,      # dip excess vs basket median for relative sleeve
     "cap_add": 0.0,          # capitulation add-on weight over counting
     "pyr_w": 0.0,            # pyramid winners target weight
     "avg_w": 0.0,            # averaging-down tranche target weight
     "slots": 3,              # max simultaneous target names
     "vol_target": 0.018,     # basket vol target for gross scaling
     "vol_scale_cap": 1.2,    # max vol-target scale up
+    "depth_pow": 0.0,        # depth-weighted sizing exponent
+    "late_flat": 0,          # flatten targets after this seq (0=off)
+    "disp_boost": 0.0,       # dispersion-regime target boost
+    "regime_slots": 0,       # regime-conditional slot count (0=off)
+    "lead_w": 0.0,           # SOL lead-lag follower sleeve weight
+    "wick_w": 0.0,           # lower-wick rejection sleeve weight
+    "gap_w": 0.0,            # gap-down reversal sleeve weight
+    "vexp_w": 0.0,           # volatility expansion sleeve weight
+    "zrev_w": 0.24,          # range-position mean reversion sleeve
 }
 
 HIST = {}      # symbol -> list of (close, high, low) as floats, oldest first
@@ -164,7 +174,7 @@ def _targets(state, feats):
         dips = sorted(f["dip"] for f in feats.values())
         med_dip = dips[len(dips) // 2]
         for sym, f in feats.items():
-            if (med_dip >= P["rel_gate"] and f["dip"] - med_dip >= 0.03
+            if (med_dip >= P["rel_gate"] and f["dip"] - med_dip >= P["rel_excess"]
                     and f["clv"] >= 0.6 and f["step"] >= 0.001):
                 want[sym] = max(want.get(sym, 0.0), P["rel_w"])
     if P["acc_w"] > 0:
@@ -172,8 +182,34 @@ def _targets(state, feats):
             if (f["ret24"] <= -0.08 and f["ret6"] <= -0.04
                     and f["clv"] >= 0.65 and f["step"] >= 0.001):
                 want[sym] = max(want.get(sym, 0.0), P["acc_w"])
-    if len(want) > P["slots"]:
-        keep = sorted(want, key=lambda s: want[s], reverse=True)[:P["slots"]]
+    if P["lead_w"] > 0 and "SOL" in feats and feats["SOL"]["step"] >= 0.01:
+        for sym, f in feats.items():
+            if sym != "SOL" and f["step"] < feats["SOL"]["step"]:
+                want[sym] = max(want.get(sym, 0.0), P["lead_w"])
+    if P["wick_w"] > 0:
+        for sym, f in feats.items():
+            if f["clv"] >= 0.85 and f["range_ratio"] >= 1.5 and f["dip"] >= 0.03:
+                want[sym] = max(want.get(sym, 0.0), P["wick_w"])
+    if P["gap_w"] > 0:
+        for sym, f in feats.items():
+            if f["step"] <= -0.02 and f["clv"] >= 0.5:
+                want[sym] = max(want.get(sym, 0.0), P["gap_w"])
+    if P["vexp_w"] > 0:
+        for sym, f in feats.items():
+            if f["range_ratio"] >= 2.5 and f["step"] >= 0.005 and f["clv"] >= 0.7:
+                want[sym] = max(want.get(sym, 0.0), P["vexp_w"])
+    if P["zrev_w"] > 0:
+        for sym, f in feats.items():
+            if f["pos72"] <= 0.25 and f["ret6"] <= -0.03 and f["clv"] >= 0.6:
+                want[sym] = max(want.get(sym, 0.0), P["zrev_w"])
+    slot_n = P["slots"]
+    if P["regime_slots"] and feats:
+        up = sum(1 for f in feats.values() if f["ret_rs"] > 0)
+        bvol = sum(f["vol"] for f in feats.values()) / len(feats)
+        if up >= 5 and bvol <= 0.012:
+            slot_n = P["regime_slots"]
+    if len(want) > slot_n:
+        keep = sorted(want, key=lambda s: want[s], reverse=True)[:slot_n]
         want = {s: want[s] for s in keep}
     cap = state.hello["caps"]["max_weight_bps"] / 10000.0 - 0.01
     want = {s: min(w, cap) for s, w in want.items()}
@@ -181,6 +217,16 @@ def _targets(state, feats):
         bvol = sum(f["vol"] for f in feats.values()) / len(feats)
         scale = min(P["vol_scale_cap"], max(0.5, P["vol_target"] / bvol))
         want = {s: min(w * scale, cap) for s, w in want.items()}
+    if P["depth_pow"] > 0 and feats:
+        med = sorted(f["vol"] for f in feats.values())[len(feats) // 2]
+        if med > 0:
+            want = {s: min(w * (med / feats[s]["vol"]) ** P["depth_pow"], cap)
+                    for s, w in want.items() if s in feats}
+    if P["disp_boost"] > 0 and feats and want:
+        dips = sorted(f["dip"] for f in feats.values())
+        disp = dips[-1] - dips[len(dips) // 2]
+        if disp >= 0.05:
+            want = {s: min(w + P["disp_boost"], cap) for s, w in want.items()}
     gross = sum(want.values())
     if gross > P["gross_cap"]:
         want = {s: w * P["gross_cap"] / gross for s, w in want.items()}
@@ -207,6 +253,8 @@ def on_batch(state, batch):
         if f is not None:
             feats[sym] = f
     want = _targets(state, feats)
+    if P["late_flat"] and state.seq >= P["late_flat"]:
+        want = {}
     if P["pyr_w"] > 0:
         for sym, meta in list(ENTRY.items()):
             price = _price(state, sym)
