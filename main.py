@@ -58,7 +58,8 @@ P = {
     "pyr_w": 0.0,            # pyramid winners target weight
     "avg_w": 0.0,            # averaging-down tranche target weight
     "slots": 3,              # max simultaneous target names
-    "vol_target": 0.016,     # basket vol target for gross scaling
+    "vol_target": 0.018,     # basket vol target for gross scaling
+    "vol_scale_cap": 1.2,    # max vol-target scale up
 }
 
 HIST = {}      # symbol -> list of (close, high, low) as floats, oldest first
@@ -178,7 +179,7 @@ def _targets(state, feats):
     want = {s: min(w, cap) for s, w in want.items()}
     if P["vol_target"] > 0 and feats:
         bvol = sum(f["vol"] for f in feats.values()) / len(feats)
-        scale = min(1.4, max(0.5, P["vol_target"] / bvol))
+        scale = min(P["vol_scale_cap"], max(0.5, P["vol_target"] / bvol))
         want = {s: min(w * scale, cap) for s, w in want.items()}
     gross = sum(want.values())
     if gross > P["gross_cap"]:
